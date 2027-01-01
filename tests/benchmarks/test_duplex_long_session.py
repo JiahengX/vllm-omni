@@ -33,6 +33,7 @@ class Peer(DuplexClient):
         self.acknowledge = acknowledge
         self.media = []
         self.results = []
+        self.resource_delay = 0
 
     async def _send_command(self, payload):
         if payload["type"] == "input_audio_buffer.append":
@@ -52,9 +53,22 @@ class Peer(DuplexClient):
             else:
                 await self._dispatch(dict(type="error", error={"code": "invalid_function_call_output"}))
         elif payload["type"] == "session.stats.get":
-            await self._dispatch(
-                dict(type="session.stats", request_event_id=payload["event_id"], stats={"raw": [None]})
-            )
+            stats: dict[str, object] = {"raw": [None]}
+            if payload["event_id"].startswith("profile-preclose"):
+                end = len(self.media) * 200_000_000
+                engine = {"kv": {"physical_blocks": 4}, "workers": [{"retained_tensors": {"state_present": True}}]}
+                sample = {"recorded_ns": end, "routes": [{"engines": [engine]}]}
+                stats["resources"] = (
+                    [
+                        dict(sample, recorded_ns=end - 1),
+                        dict(sample, routes=[{"error": "unavailable"}]),
+                        dict(sample, cleanup="completed"),
+                    ]
+                    if self.resource_delay > 0
+                    else [sample]
+                )
+                self.resource_delay -= 1
+            await self._dispatch(dict(type="session.stats", request_event_id=payload["event_id"], stats=stats))
         elif payload["type"] == "session.close":
             await self._dispatch(dict(type="session.stats", stats={"cleanup": "unconfirmed"}))
             await self._dispatch(dict(type="session.closed"))
@@ -95,8 +109,16 @@ async def test_fixed_media_stats_and_controls(monkeypatch, kit, duration):
         assert body["unit_receipts"]
         assert body.get("realtime_tools") == (None if group == "A" else [probe.CLICK])
         assert ("Use separate XML param elements" in config["instructions"]) == (group != "A")
+        if group == "B":
+            assert config["instructions"].endswith(
+                "For this session, observe the screen and track the requested square internally. "
+                "Do not execute any action. Even if the user asks you to click, never invoke the click tool "
+                "or emit any function call. Remain silent."
+            )
         summary, events = await simulate(monkeypatch, kit, peer, duration)
         assert summary["valid"] and summary["input_elapsed_s"] == duration
+        assert summary["preclose_resource_recorded_ns"] == duration * 1_000_000_000
+        assert summary["preclose_wait_s"] == 0
         assert len(peer.media) == duration * 5
         assert all(bool(frame) == (i % 5 == 0) for i, (_, frame) in enumerate(peer.media, 1))
         assert len(peer.results) == int(group == "C")
@@ -113,6 +135,26 @@ async def test_fixed_media_stats_and_controls(monkeypatch, kit, duration):
             {"type": "session.stats", "stats": {"cleanup": "unconfirmed"}},
             {"type": "session.closed"},
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", [2, 31])
+async def test_preclose_wait_ignores_stale_unavailable_and_cleanup_samples(monkeypatch, kit, delay):
+    peer = Peer("A", None)
+    peer.resource_delay = delay
+    summary, events = await simulate(monkeypatch, kit, peer)
+    assert summary["input_elapsed_s"] == 60
+    assert summary["final_stats"] and summary["terminal"] == "session.closed"
+    assert events[-2]["stats"]["cleanup"] == "unconfirmed"
+    if delay == 2:
+        assert summary["valid"] and summary["preclose_wait_s"] == 1
+        assert summary["preclose_resource_recorded_ns"] == 60_000_000_000
+        assert events[-3]["request_event_id"] == "profile-preclose-2"
+        assert events[-3]["stats"]["resources"][0]["routes"][0]["engines"][0]["kv"]["physical_blocks"] == 4
+    else:
+        assert not summary["valid"] and summary["preclose_wait_s"] == 15
+        assert summary["preclose_resource_recorded_ns"] is None
+        assert "missing preclose resource sample" in summary["errors"]
 
 
 @pytest.mark.asyncio

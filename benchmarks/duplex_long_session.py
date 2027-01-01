@@ -54,7 +54,15 @@ def session_config(group: str) -> SessionConfig:
         instructions += (
             "Use separate XML param elements for x and y. Do not mix JSON syntax into XML parameter values. "
         )
-    instructions += "Use the click tool to click that centre." if group == "C" else "Never call any tool."
+    instructions += {
+        "A": "Never call any tool.",
+        "B": (
+            "For this session, observe the screen and track the requested square internally. "
+            "Do not execute any action. Even if the user asks you to click, never invoke the click tool "
+            "or emit any function call. Remain silent."
+        ),
+        "C": "Use the click tool to click that centre.",
+    }[group]
     return SessionConfig(
         modalities=("text",), temperature=0, instructions=instructions, overlap_policy="listen_only", extra_body=body
     )
@@ -102,6 +110,23 @@ def valid_click(item: dict) -> bool:
     )
 
 
+def resource_time_ns(stats: dict, duration: int) -> int | None:
+    """Ledger time since server session open, independent of the client input clock."""
+    for sample in reversed(stats.get("resources") or []):
+        timestamp = sample.get("recorded_ns")
+        if "cleanup" in sample or sample.get("error") or not isinstance(timestamp, int):
+            continue
+        if timestamp >= duration * 1_000_000_000 and any(
+            (engine.get("kv") or {}).get("physical_blocks") is not None
+            and any(worker.get("retained_tensors") for worker in engine.get("workers") or [])
+            for route in sample.get("routes") or []
+            if not route.get("error")
+            for engine in route.get("engines") or []
+        ):
+            return timestamp
+    return None
+
+
 async def profile(client: DuplexClient, group: str, duration: int, minute: bytes, frames: list[str], log):
     sent = hashlib.sha256()
     chunks = 0
@@ -113,6 +138,7 @@ async def profile(client: DuplexClient, group: str, duration: int, minute: bytes
     final_stats = False
     started = monotonic()
     elapsed = 0.0
+    resource_ns = wait_s = None
 
     def record(kind, **data):
         print(json.dumps(dict(at_s=monotonic() - started, kind=kind, **data)), file=log, flush=True)
@@ -164,8 +190,10 @@ async def profile(client: DuplexClient, group: str, duration: int, minute: bytes
             stats = await client.get_session_stats(event_id=f"profile-{label}", timeout_s=5)
             if not stats:
                 fail(f"empty stats {label}")
+            return stats
         except Exception as exc:
             fail(f"stats {label}: {exc!r}")
+            return {}
 
     async def periodic():
         for second in range(10, duration + 1, 10):
@@ -196,7 +224,27 @@ async def profile(client: DuplexClient, group: str, duration: int, minute: bytes
     finally:
         polling.cancel()
         await asyncio.gather(polling, return_exceptions=True)
-        if not reader.done():
+        if not reader.done() and not missing and chunks == duration * 5:
+            waiting = monotonic()
+            attempt = 0
+            try:
+                async with asyncio.timeout(15):
+                    while not reader.done() and monotonic() - waiting < 15:
+                        label = f"preclose-{attempt}" if attempt else "preclose"
+                        resource_ns = resource_time_ns(await snapshot(label), duration)
+                        if resource_ns is not None:
+                            record("preclose_resource", request_event_id=f"profile-{label}", recorded_ns=resource_ns)
+                            break
+                        attempt += 1
+                        await sleep(0.5)
+            except TimeoutError:
+                pass
+            except (AttributeError, TypeError) as exc:
+                fail(f"invalid resource snapshot: {exc!r}")
+            wait_s = monotonic() - waiting
+            if resource_ns is None:
+                fail("missing preclose resource sample")
+        elif not reader.done():
             await snapshot("preclose")
         try:
             await client.close()
@@ -215,6 +263,8 @@ async def profile(client: DuplexClient, group: str, duration: int, minute: bytes
     return dict(
         sent_sha256=sent.hexdigest(),
         input_elapsed_s=elapsed,
+        preclose_resource_recorded_ns=resource_ns,
+        preclose_wait_s=wait_s,
         sent_pcm_s=chunks / 5,
         missing_audio_end_us=sorted(missing),
         calls=sorted(calls),
