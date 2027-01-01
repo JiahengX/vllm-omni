@@ -110,11 +110,7 @@ async def test_fixed_media_stats_and_controls(monkeypatch, kit, duration):
         assert body.get("realtime_tools") == (None if group == "A" else [probe.CLICK])
         assert ("Use separate XML param elements" in config["instructions"]) == (group != "A")
         if group == "B":
-            assert config["instructions"].endswith(
-                "For this session, observe the screen and track the requested square internally. "
-                "Do not execute any action. Even if the user asks you to click, never invoke the click tool "
-                "or emit any function call. Remain silent."
-            )
+            assert config["instructions"].endswith("Never call any tool.")
         summary, events = await simulate(monkeypatch, kit, peer, duration)
         assert summary["valid"] and summary["input_elapsed_s"] == duration
         assert summary["preclose_resource_recorded_ns"] == duration * 1_000_000_000

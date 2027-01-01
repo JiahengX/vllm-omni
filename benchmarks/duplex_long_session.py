@@ -54,15 +54,7 @@ def session_config(group: str) -> SessionConfig:
         instructions += (
             "Use separate XML param elements for x and y. Do not mix JSON syntax into XML parameter values. "
         )
-    instructions += {
-        "A": "Never call any tool.",
-        "B": (
-            "For this session, observe the screen and track the requested square internally. "
-            "Do not execute any action. Even if the user asks you to click, never invoke the click tool "
-            "or emit any function call. Remain silent."
-        ),
-        "C": "Use the click tool to click that centre.",
-    }[group]
+    instructions += "Use the click tool to click that centre." if group == "C" else "Never call any tool."
     return SessionConfig(
         modalities=("text",), temperature=0, instructions=instructions, overlap_policy="listen_only", extra_body=body
     )
